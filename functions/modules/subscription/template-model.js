@@ -26,3 +26,17 @@ export function createUnifiedTemplateModel(input = {}) {
 export function normalizeUnifiedTemplateModel(model = {}) {
     return createUnifiedTemplateModel(model);
 }
+
+/**
+ * 格式化规则的附加参数（如 no-resolve），返回 ",no-resolve" 形式的后缀。
+ * 模板里 GEOIP/IP-CIDR 等规则写的 no-resolve 存在 rule.extras 中，
+ * 渲染时必须带上，否则客户端会对域名连接触发 DNS 解析。
+ * 只保留合法的参数形态，避免把任意文本注入生成的配置。
+ */
+export function formatRuleExtras(rule) {
+    if (!Array.isArray(rule?.extras)) return '';
+    const extras = rule.extras
+        .map((extra) => String(extra || '').trim())
+        .filter((extra) => /^[a-zA-Z][a-zA-Z0-9_-]*(=[^,\s]+)?$/.test(extra));
+    return extras.length > 0 ? `,${extras.join(',')}` : '';
+}

@@ -68,7 +68,7 @@ function parseRuleLine(line) {
     };
 }
 
-function parseAclRuleSetLine(line) {
+function parseAclRuleSetLine(line, { isChinaClient = false } = {}) {
     const raw = line.replace(/^ruleset=/i, '');
     const parts = raw.split(',').map((part) => part.trim());
     if (parts.length < 2) return null;
@@ -97,7 +97,8 @@ function parseAclRuleSetLine(line) {
 
     return {
         type: 'rule-set',
-        value: pinRemoteRuleUrl(source),
+        // 按请求方地理位置解析模板规则源下载链路（国内 gh-proxy 加速 / 国外直连）
+        value: pinRemoteRuleUrl(source, { isChinaClient }),
         policy,
         source: 'remote',
         extras: [],
@@ -127,16 +128,20 @@ function parseAclProxyGroupLine(line) {
             options.url = part;
             continue;
         }
-        // 支持纯数字或带逗号的数字序列（如 300 或 300,,50）
+        // 支持纯数字或带逗号的数字序列。兼容三种写法：
+        //   300          只有间隔
+        //   300,,50      间隔,,容差（MiSub 内置模板写法）
+        //   480,5,50     间隔,超时,容差（subconverter/ACL4SSR 写法，超时忽略）
+        // 旧解析把 480,5,50 的容差误读为 5；三段时容差取第三段。
         if (/^\d+(?:,\s*\d*)*$/.test(part)) {
-            const nums = part
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean)
-                .map(Number);
-            if (nums.length > 0) {
-                if (!options.interval) options.interval = nums[0];
-                if (nums.length > 1 && !options.tolerance) options.tolerance = nums[1];
+            const segments = part.split(',').map((s) => s.trim());
+            const interval = Number(segments[0]);
+            if (interval > 0 && !options.interval) options.interval = interval;
+            const toleranceSegment =
+                segments.length >= 3 ? segments[2] : segments.length === 2 ? segments[1] : '';
+            const tolerance = Number(toleranceSegment);
+            if (toleranceSegment !== '' && Number.isFinite(tolerance) && !options.tolerance) {
+                options.tolerance = tolerance;
             }
             continue;
         }
@@ -186,7 +191,7 @@ export function parseIniTemplate(templateText, options = {}) {
         .filter(Boolean);
     const parsedAclRules = aclCustomLines
         .filter((line) => /^ruleset=/i.test(line.trim()))
-        .map(parseAclRuleSetLine)
+        .map((line) => parseAclRuleSetLine(line, options))
         .filter(Boolean);
     const parsedChainProxy = aclCustomLines
         .filter((line) => /^custom_chain_proxy=/i.test(line.trim()))

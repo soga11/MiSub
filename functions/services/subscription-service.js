@@ -4,7 +4,6 @@
  */
 
 import { parseNodeList } from '../modules/utils/node-parser.js';
-import { parseNodeInfo } from '../modules/utils/geo-utils.js';
 import { getProcessedUserAgent } from '../utils/format-utils.js';
 import { buildFetchProxyUrl } from '../utils/fetch-proxy-utils.js';
 import {
@@ -19,6 +18,15 @@ import { runOperatorChain } from '../utils/operator-runner.js';
 import { createTimeoutFetch } from '../modules/utils.js';
 import { assertPublicNetworkUrl } from '../modules/security-utils.js';
 import { isSuspiciousNodeCountDrop } from './node-cache-service.js';
+import {
+    ensureSnapshotForOutput,
+    getNodeSnapshotForOutput,
+    isNodePersistenceEnabled,
+} from './node-persistence-service.js';
+import {
+    applyFilterRules as applyFilterRulesShared,
+    applySubscriptionTransforms as applySubscriptionTransformsShared,
+} from './subscription-node-transform.js';
 
 /**
  * 订阅获取配置常量
@@ -349,7 +357,25 @@ export function buildSubscriptionNodeCacheKey(sub = {}) {
     return `node_cache_subscription_url_${Math.abs(hash).toString(36)}`;
 }
 
-async function readSubscriptionNodeCache(storage, sub) {
+/**
+ * 构建订阅"过滤配置"指纹（exclude 文本 + 算子链 + 旧版 nodeTransform）。
+ * 用于区分"节点数缩减是用户改了过滤配置"与"上游响应被截断"：
+ * 前者是预期行为，不应触发骤降保护或回退旧缓存。
+ */
+export function buildSubscriptionFilterFingerprint(sub = {}) {
+    const exclude = typeof sub.exclude === 'string' ? sub.exclude.trim() : '';
+    const operators = Array.isArray(sub.operators) ? JSON.stringify(sub.operators) : '';
+    const nodeTransform = sub.nodeTransform ? JSON.stringify(sub.nodeTransform) : '';
+    return JSON.stringify([exclude, operators, nodeTransform]);
+}
+
+/**
+ * 读取单机场订阅的保护性缓存（预览链路与输出链路共用）。
+ * @param {Object} storage 存储适配器
+ * @param {Object} sub 订阅对象（用于构建缓存 key）
+ * @returns {Promise<{nodes: string[], nodeCount: number, updatedAt: string, filterFingerprint?: string}|null>}
+ */
+export async function readSubscriptionNodeCache(storage, sub) {
     if (!storage?.get) return null;
     try {
         const cached = await storage.get(buildSubscriptionNodeCacheKey(sub));
@@ -372,6 +398,7 @@ async function writeSubscriptionNodeCache(storage, sub, nodes) {
             nodes: realNodes,
             nodeCount: realNodes.length,
             updatedAt: new Date().toISOString(),
+            filterFingerprint: buildSubscriptionFilterFingerprint(sub),
             sourceId: sub?.id || null,
             sourceName: sub?.name || '',
             sourceUrl: sub?.url || '',
@@ -645,36 +672,12 @@ export async function generateCombinedNodeList(
 
     // [增强修复] 定义统一的订阅源级转换中枢
     const applySubscriptionTransforms = async (nodes, subSource) => {
-        if (!nodes || nodes.length === 0) return [];
-
-        let currentNodes = [...nodes];
-
-        // 1. [配置水合] 执行 Workflow 算子 (操作符)
-        let subOperators = ensureArray(subSource?.operators);
-        if (
-            !subOperators.length &&
-            subSource?.nodeTransform?.enabled &&
-            subSource.nodeTransform.operators
-        ) {
-            subOperators = ensureArray(subSource.nodeTransform.operators);
-        }
-
-        if (subOperators.length > 0) {
-            currentNodes = await runOperatorChain(currentNodes, subOperators, {
-                subName: subSource?.name,
-                userAgent,
-                config,
-            });
-        }
-
-        // 2. 应用传统的文本过滤规则 (exclude/include)
-        currentNodes = applyFilterRules(currentNodes, subSource);
-
-        return currentNodes;
+        return applySubscriptionTransformsShared(nodes, subSource, { userAgent, config });
     };
 
     // 重构后的手动节点处理逻辑
     const manualSubSourceGroups = misubs.filter((sub) => {
+        if (sub?.isFromSubProfile) return true;
         const url = typeof sub?.url === 'string' ? sub.url.trim() : '';
         return Boolean(url) && !/^https?:\/\//i.test(url);
     });
@@ -689,13 +692,15 @@ export async function generateCombinedNodeList(
                 plusAsSpace: Boolean(sub?.plusAsSpace),
             });
             const customNodeName = typeof sub.name === 'string' ? sub.name.trim() : '';
-            if (customNodeName) processedUrl = applyManualNodeName(processedUrl, customNodeName);
+            if (customNodeName && !sub?.isFromSubProfile)
+                processedUrl = applyManualNodeName(processedUrl, customNodeName);
 
             const nodeGroup = typeof sub.group === 'string' ? sub.group.trim() : '';
             if (prependGroupName && nodeGroup && !skipPrefixDueToRenaming)
                 processedUrl = prependNodeName(processedUrl, nodeGroup);
 
-            const shouldAddPrefix = shouldPrependManualNodes && !skipPrefixDueToRenaming;
+            const shouldAddPrefix =
+                shouldPrependManualNodes && !skipPrefixDueToRenaming && !sub?.isFromSubProfile;
             const finalRawUrl = shouldAddPrefix
                 ? prependNodeName(processedUrl, manualNodePrefix)
                 : processedUrl;
@@ -713,7 +718,12 @@ export async function generateCombinedNodeList(
     const processedManualNodeList = manualProcessedLines.join('\n');
 
     const httpSubs = misubs.filter(
-        (sub) => sub && sub.url && /^https?:\/\//i.test(sub.url) && !/^https?:\/\/[^/?#]+:\d+\/?#/i.test(sub.url)
+        (sub) =>
+            !sub?.isFromSubProfile &&
+            sub &&
+            sub.url &&
+            /^https?:\/\//i.test(sub.url) &&
+            !/^https?:\/\/[^/?#]+:\d+\/?#/i.test(sub.url)
     );
     const limiter = createConcurrencyLimiter(FETCH_CONFIG.CONCURRENCY);
     let upstreamSuccessCount = 0; // 追踪真正从远程拉取成功的订阅数（不含 per-sub 缓存回退）
@@ -732,14 +742,52 @@ export async function generateCombinedNodeList(
                 nodeCount: 0,
                 userInfo: null,
             };
+            // 只提供给当前响应（流量/到期虚拟节点）使用；不写回 subscriptions。
             recordCurrentRequestRuntimeInfo(context, sub, runtimeInfo);
-            scheduleSubscriptionRuntimeInfoUpdate(context, storage, sub, runtimeInfo);
         };
+
+        // D1 节点持久化模式：有快照就只读快照；没有快照时做一次懒初始化
+        // （首次启用后，只有用户真正访问订阅组才会拉取并入库）。
+        if (context?.env && isNodePersistenceEnabled(context.env, context.config || {})) {
+            const budget = Number.isFinite(context.lazyInitBudget) ? context.lazyInitBudget : 3;
+            let snapshot = await getNodeSnapshotForOutput(context.env, sub);
+            const needsRefresh = !snapshot || snapshot.fingerprintMatches === false;
+            if (needsRefresh && budget > 0) {
+                context.lazyInitBudget = budget - 1;
+                snapshot = await ensureSnapshotForOutput(context.env, sub, { reason: 'subscription' });
+            }
+            if (!snapshot) {
+                recordEmptyRuntimeInfo();
+                return '';
+            }
+            recordCurrentRequestRuntimeInfo(context, sub, {
+                nodeCount: snapshot.nodeCount,
+                userInfo: snapshot.userInfo,
+            });
+            // 快照在入库时已经应用过该订阅的算子链与 include/exclude，
+            // 这里不能再转一次（否则重命名类算子会被叠加两次）。
+            const realSnapshotNodes = snapshot.nodes.filter(isRealProxyNode);
+            if (realSnapshotNodes.length === 0) return '';
+            const shouldPrependSubscriptions = profilePrefixSettings?.enableSubscriptions ?? true;
+            const shouldAddSubPrefix = shouldPrependSubscriptions && !skipPrefixDueToRenaming;
+            return shouldAddSubPrefix && sub.name
+                ? realSnapshotNodes.map((node) => prependNodeName(node, sub.name)).join('\n')
+                : realSnapshotNodes.join('\n');
+        }
         const readCachedNodes = async () => {
             if (!cacheEnabled) return [];
             const cached = await readSubscriptionNodeCache(storage, sub);
             return cached?.nodes || [];
         };
+        const readCacheEntry = async () => {
+            if (!cacheEnabled) return null;
+            return readSubscriptionNodeCache(storage, sub);
+        };
+        // 旧缓存没有指纹时视为"配置未变化"，保持原有的截断保护行为
+        const hasFilterConfigChanged = (cached) =>
+            Boolean(cached) &&
+            typeof cached.filterFingerprint === 'string' &&
+            cached.filterFingerprint !== buildSubscriptionFilterFingerprint(sub);
 
         try {
             const customUserAgent =
@@ -804,6 +852,11 @@ export async function generateCombinedNodeList(
 
             let validNodes = fallbackParsedObjects.map((node) => node.url);
 
+            // [截断检测基线] 骤降保护必须基于"过滤前"的上游真实节点数：
+            // 用户配置的 include/exclude 过滤与算子链造成的缩减是预期行为，
+            // 若基于过滤后的数量比较，开启仅包含过滤会导致输出被整体清空。
+            const upstreamRealNodeCount = validNodes.filter(isRealProxyNode).length;
+
             // --- 统一转换治理 (算子 + 过滤 + 组级诊断) ---
             validNodes = await applySubscriptionTransforms(validNodes, sub);
 
@@ -814,11 +867,11 @@ export async function generateCombinedNodeList(
             );
             if (
                 Number.isFinite(knownNodeCount) &&
-                isSuspiciousNodeCountDrop(knownNodeCount, realNodes.length)
+                isSuspiciousNodeCountDrop(knownNodeCount, upstreamRealNodeCount)
             ) {
                 const cachedNodes = await readCachedNodes();
                 console.warn(
-                    `[Subscription] Rejecting suspicious node-count drop for ${sub.id || sub.url} (${knownNodeCount} known -> ${realNodes.length} fetched)`
+                    `[Subscription] Rejecting suspicious node-count drop for ${sub.id || sub.url} (${knownNodeCount} known -> ${upstreamRealNodeCount} fetched)`
                 );
                 if (cachedNodes.length > 0) return cachedNodes.join('\n');
                 // Do not write nodeCount=0 here: this response is suspicious,
@@ -826,15 +879,19 @@ export async function generateCombinedNodeList(
                 return '';
             }
             if (cacheEnabled && realNodes.length === 0) {
-                return (await readCachedNodes()).join('\n');
-            }
-            if (cacheEnabled) {
-                const cachedNodes = await readCachedNodes();
-                if (isSuspiciousNodeCountDrop(cachedNodes.length, realNodes.length)) {
+                // 过滤条件变化后命中 0 节点是配置的预期结果，不能回退旧配置的缓存节点
+                const cached = await readCacheEntry();
+                if (!hasFilterConfigChanged(cached)) return (cached?.nodes || []).join('\n');
+            } else if (cacheEnabled) {
+                const cached = await readCacheEntry();
+                if (
+                    !hasFilterConfigChanged(cached) &&
+                    isSuspiciousNodeCountDrop(cached?.nodes?.length || 0, realNodes.length)
+                ) {
                     console.warn(
-                        `[SubscriptionCache] Refusing suspicious node-count drop for ${sub.id || sub.url} (${cachedNodes.length} -> ${realNodes.length})`
+                        `[SubscriptionCache] Refusing suspicious node-count drop for ${sub.id || sub.url} (${cached.nodes.length} -> ${realNodes.length})`
                     );
-                    return cachedNodes.join('\n');
+                    return cached.nodes.join('\n');
                 }
             }
             if (!cacheEnabled && realNodes.length === 0) {
@@ -861,7 +918,6 @@ export async function generateCombinedNodeList(
                     ...(realNodes.length >= 10 ? { lastGoodNodeCount: realNodes.length } : {}),
                 };
                 recordCurrentRequestRuntimeInfo(context, sub, runtimeInfo);
-                scheduleSubscriptionRuntimeInfoUpdate(context, storage, sub, runtimeInfo);
             }
 
             // 判断是否启用订阅前缀（智能重命名启用时跳过）
@@ -1135,141 +1191,11 @@ function applyManualNodeName(nodeUrl, customName) {
  * @param {Object} sub - 订阅对象
  * @returns {Array} - 过滤后的节点列表
  */
-function applyFilterRules(validNodes, sub) {
-    const ruleText = sub.exclude;
-    if (!ruleText || ruleText.trim() === '') return validNodes;
-
-    const lines = ruleText
-        .split('\n')
-        .map((r) => r.trim())
-        .filter(Boolean);
-
-    if (lines.length === 0) return validNodes;
-
-    // 规则分割：--- 为分隔，keep: 为白名单
-    const dividerIndex = lines.findIndex((line) => line === '---');
-    const hasDivider = dividerIndex !== -1;
-
-    const excludeLines = hasDivider
-        ? lines.slice(0, dividerIndex)
-        : lines.filter((line) => !line.toLowerCase().startsWith('keep:'));
-
-    const keepLines = hasDivider
-        ? lines.slice(dividerIndex + 1)
-        : lines.filter((line) => line.toLowerCase().startsWith('keep:'));
-
-    const excludeRules = buildRuleSet(excludeLines, false);
-    const keepRules = buildRuleSet(keepLines, true);
-
-    const whitelistOnly = !hasDivider && keepRules.hasRules;
-    const shouldApplyWhitelist = (hasDivider && keepRules.hasRules) || whitelistOnly;
-
-    const afterExclude = whitelistOnly
-        ? [...validNodes]
-        : filterNodes(validNodes, excludeRules, 'exclude');
-
-    return shouldApplyWhitelist ? filterNodes(afterExclude, keepRules, 'include') : afterExclude;
+export function applyFilterRules(validNodes, sub) {
+    return applyFilterRulesShared(validNodes, sub);
 }
 
-/**
- * 应用订阅治理转换：算子链 + 基于文本的过滤
- * @param {string[]} nodeUrls
- * @param {Object} sub
- * @returns {Promise<string[]>}
- */
-async function applySubscriptionTransforms(nodeUrls, sub) {
-    if (!nodeUrls || nodeUrls.length === 0) return [];
 
-    let processed = [...nodeUrls];
-
-    // 1. 应用算子链 (如果有算子定义)
-    if (Array.isArray(sub.operators) && sub.operators.length > 0) {
-        processed = await runOperatorChain(processed, sub.operators);
-    }
-
-    // 2. 应用传统的过滤规则 (exclude/include)
-    processed = applyFilterRules(processed, sub);
-
-    return processed;
-}
-
-function buildRuleSet(lines, stripKeepPrefix = false) {
-    const protocols = new Set();
-    const patterns = [];
-
-    for (const rawLine of lines) {
-        let line = rawLine.trim();
-        if (!line || line === '---') continue;
-
-        if (stripKeepPrefix && line.toLowerCase().startsWith('keep:')) {
-            line = line.substring('keep:'.length).trim();
-        }
-        if (!line) continue;
-
-        if (line.toLowerCase().startsWith('proto:')) {
-            const parts = line
-                .substring('proto:'.length)
-                .split(',')
-                .map((p) => p.trim().toLowerCase())
-                .filter(Boolean);
-            parts.forEach((p) => protocols.add(p));
-            continue;
-        }
-
-        patterns.push(line);
-    }
-
-    const nameRegex = buildSafeRegex(patterns);
-    return {
-        protocols,
-        nameRegex,
-        hasRules: protocols.size > 0 || Boolean(nameRegex),
-    };
-}
-
-function buildSafeRegex(patterns) {
-    if (!patterns.length) return null;
-    try {
-        return new RegExp(patterns.join('|'), 'i');
-    } catch (e) {
-        console.warn('Invalid include/exclude regex, skipped:', e.message);
-        return null;
-    }
-}
-
-function filterNodes(nodes, rules, mode = 'exclude') {
-    if (!rules || !rules.hasRules) return nodes;
-    const isInclude = mode === 'include';
-
-    return nodes.filter((nodeLink) => {
-        // [升级] 传统过滤引擎现在也支持元数据/ISO感知
-        const nodeInfo = parseNodeInfo(nodeLink);
-        const protocol = nodeInfo.protocol || '';
-        const nodeName = nodeInfo.name || '';
-        const regionZh = nodeInfo.region || '';
-
-        // --- [ISO感知核心逻辑] ---
-        // 我们利用 geo-utils 中的 extractNodeRegion 来反查 ISO 代码
-        // 虽然 info 里没显式带 regionCode，但在 rules 匹配时增加深度检测
-        const protocolHit = protocol && rules.protocols.has(protocol);
-
-        let nameHit = false;
-        if (rules.nameRegex) {
-            // [双重匹配] 匹配原始名称、中文名，以及尝试匹配 ISO 关键词
-            nameHit = rules.nameRegex.test(nodeName) || rules.nameRegex.test(regionZh);
-
-            // 如果上述没中，但规则包含大写 ISO 代码，尝试深度匹配
-            if (!nameHit && /^[A-Z]{2}$/.test(rules.nameRegex.source)) {
-                // 这里可以进一步扩展，但为了性能目前保持双重匹配
-            }
-        }
-
-        if (isInclude) {
-            return protocolHit || nameHit;
-        }
-        return !(protocolHit || nameHit);
-    });
-}
 
 /**
  * 桥接模式：将旧版 NodeTransform 配置转换为新的 Operator 列表

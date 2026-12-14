@@ -1,11 +1,21 @@
 import { StorageFactory } from '../../storage-adapter.js';
 import { createJsonResponse } from '../utils.js';
 import { parseNodeInfo } from '../utils/geo-utils.js';
-import { calculateProtocolStats, calculateRegionStats } from '../utils/node-parser.js';
+import {
+    calculateProtocolStats,
+    calculateRegionStats,
+    parseNodeList,
+} from '../utils/node-parser.js';
 import { applyNodeTransformPipeline } from '../../utils/node-transformer.js';
 import { runOperatorChain } from '../../utils/operator-runner.js';
 import { KV_KEY_SUBS, KV_KEY_PROFILES, KV_KEY_SETTINGS, DEFAULT_SETTINGS } from '../config.js';
 import { fetchSubscriptionNodes } from './node-fetcher.js';
+import {
+    ensureSnapshotForOutput,
+    getNodeSnapshotForOutput,
+    isNodePersistenceEnabled,
+    maybeRefreshDueNodes,
+} from '../../services/node-persistence-service.js';
 import { applyManualNodeName } from '../utils/node-cleaner.js';
 import { resolveProfileManualNodeIds } from '../utils/profile-node-selection.js';
 
@@ -105,8 +115,25 @@ export async function handleProfileMode(
     profileId,
     userAgent,
     applyTransform = false,
-    skipCertVerify = false
+    skipCertVerify = false,
+    depth = 0,
+    visited = new Set(),
+    context = null
 ) {
+    if (depth > 3 || (profileId && visited.has(profileId))) {
+        console.warn(
+            `[Profile Nesting] 触发深度超限或循环引用保护: profileId=${profileId}, depth=${depth}`
+        );
+        return {
+            success: false,
+            subscriptions: [],
+            nodes: [],
+            totalCount: 0,
+            stats: { protocols: {}, regions: {} },
+            error: '循环引用或嵌套层级过深',
+        };
+    }
+
     const storageAdapter = StorageFactory.createAdapter(
         env,
         await StorageFactory.getStorageType(env)
@@ -116,7 +143,7 @@ export async function handleProfileMode(
         typeof storageAdapter.getProfileById === 'function'
             ? await storageAdapter.getProfileById(profileId)
             : ((await storageAdapter.get(KV_KEY_PROFILES)) || []).find(
-                  (p) => (p.customId && p.customId === profileId) || p.id === profileId
+                  (p) => p.id === profileId || p.customId === profileId || p.linkId === profileId
               );
     const settings = (await storageAdapter.get(KV_KEY_SETTINGS)) || DEFAULT_SETTINGS;
 
@@ -150,18 +177,27 @@ export async function handleProfileMode(
         }
     });
 
-    // 手工节点并入 targetMisubs，供后续 manualNodes 分支处理
+    // 手工节点单独收集（profileNodeIds 已含自动包含全部手工节点的解析结果），
+    // 与上游 targetManualNodes 分支对齐，避免被当作订阅源抓取。
+    const targetManualNodes = [];
     profileNodeIds.forEach((id) => {
         const node = misubMap.get(id);
-        if (node && node.enabled && !/^https?:\/\//i.test(node.url)) {
-            targetMisubs.push(node);
-        }
+        if (node && node.enabled) targetManualNodes.push(node);
     });
 
-    const targetSubscriptions = targetMisubs.filter((sub) => !/^https?:\/\/[^/?#]+:\d+(?:[/?#]|$)/i.test(sub.url));
-    const manualNodes = targetMisubs.filter((sub) => !targetSubscriptions.includes(sub));
+    const httpProxyPattern = /^https?:\/\/[^/?#]+:\d+(?:[/?#]|$)/i;
+    const targetSubscriptions = targetMisubs.filter((sub) => !httpProxyPattern.test(sub.url));
+    const httpProxyNodes = targetMisubs.filter((sub) => httpProxyPattern.test(sub.url));
+    const seenManualIds = new Set();
+    const allManualNodes = [];
+    for (const node of [...httpProxyNodes, ...targetManualNodes]) {
+        const key = node?.id || node?.url;
+        if (!node || (key && seenManualIds.has(key))) continue;
+        if (key) seenManualIds.add(key);
+        allManualNodes.push(node);
+    }
     // 处理手工节点（直接解析节点URL），并将用户自定义名称写入 URL。
-    const manualNodeResults = manualNodes.map((node) => {
+    const manualNodeResults = allManualNodes.map((node) => {
         const customName = typeof node.name === 'string' ? node.name.trim() : '';
         const effectiveUrl = customName ? applyManualNodeName(node.url, customName) : node.url;
 
@@ -184,10 +220,59 @@ export async function handleProfileMode(
         };
     });
 
-    // 并行获取HTTP订阅节点
+    // 预览/嵌套订阅也是一次后端命中：顺便做一次到期检查（后台执行，不阻塞预览）。
+    // 预览同样是一次后端命中：有 waitUntil 就真正后台刷新，没有也绝不阻塞预览。
+    if (isNodePersistenceEnabled(env, settings) && Array.isArray(targetSubscriptions)) {
+        const previewContext = { ...(context || {}), env, config: settings };
+        const dueRun = maybeRefreshDueNodes(previewContext, targetSubscriptions, {
+            reason: 'preview',
+        }).catch((error) =>
+            console.warn('[NodePersistence] preview due refresh failed:', error?.message || error)
+        );
+        if (typeof previewContext.waitUntil === 'function') previewContext.waitUntil(dueRun);
+        else void dueRun;
+    }
+
+    // 并行获取HTTP订阅节点。
+    // D1 节点持久化开启时只读快照，绝不回源机场；否则走实时拉取（失败时回退保护性缓存）。
+    const persistenceEnabled = isNodePersistenceEnabled(env, settings);
+    // 单次请求最多为 3 个「还没有快照」的机场做懒初始化，避免首访超时；
+    // 剩下的会在下一次访问时继续补齐。
+    let lazyBudget = 3;
     const subscriptionResults = await Promise.all(
-        targetSubscriptions.map((sub) =>
-            fetchSubscriptionNodes(
+        targetSubscriptions.map(async (sub) => {
+            if (persistenceEnabled) {
+                const budget = Number.isFinite(lazyBudget) ? lazyBudget : 3;
+                let snapshot = await getNodeSnapshotForOutput(env, sub);
+                const needsRefresh = !snapshot || snapshot.fingerprintMatches === false;
+                if (needsRefresh && budget > 0) {
+                    lazyBudget = budget - 1;
+                    snapshot = await ensureSnapshotForOutput(env, sub, { reason: 'preview' });
+                }
+                if (!snapshot) {
+                    return {
+                        subscriptionName: sub.name,
+                        url: sub.url,
+                        success: true,
+                        nodes: [],
+                        error: null,
+                        fromPersistence: true,
+                    };
+                }
+                const parsedNodes = parseNodeList(snapshot.nodes.join('\n'), {
+                    plusAsSpace: Boolean(sub?.plusAsSpace),
+                });
+                return {
+                    subscriptionName: sub.name,
+                    url: sub.url,
+                    success: true,
+                    nodes: parsedNodes,
+                    error: null,
+                    fromPersistence: true,
+                    cacheUpdatedAt: snapshot.lastSuccessAt,
+                };
+            }
+            return fetchSubscriptionNodes(
                 sub.url,
                 sub.name,
                 userAgent,
@@ -197,13 +282,56 @@ export async function handleProfileMode(
                 sub.fetchProxy,
                 skipCertVerify,
                 Boolean(sub?.plusAsSpace),
-                sub?.enableNodeCache === true
-            )
-        )
+                sub?.enableNodeCache === true,
+                storageAdapter,
+                sub
+            );
+        })
     );
 
+    // 3. 处理嵌套的组合订阅 (Sub-Profiles)
+    const profileSubProfileIds = profile.subProfiles || [];
+    const nestedSubProfileResults = [];
+    if (Array.isArray(profileSubProfileIds) && profileSubProfileIds.length > 0 && depth < 3) {
+        const nextVisited = new Set(visited);
+        if (profile.id) nextVisited.add(profile.id);
+        if (profile.customId) nextVisited.add(profile.customId);
+
+        for (const subProfileId of profileSubProfileIds) {
+            if (!subProfileId || nextVisited.has(subProfileId)) {
+                console.warn(`[Profile Nesting] 跳过循环引用或空子订阅组: ${subProfileId}`);
+                continue;
+            }
+            try {
+                const subResult = await handleProfileMode(
+                    request,
+                    env,
+                    subProfileId,
+                    userAgent,
+                    true, // 应用子订阅自身的算子与清洗规则
+                    skipCertVerify,
+                    depth + 1,
+                    nextVisited
+                );
+                if (subResult.success && Array.isArray(subResult.nodes)) {
+                    nestedSubProfileResults.push({
+                        subscriptionName: subResult.profileName || '组合订阅',
+                        group: subResult.profileName || '组合订阅',
+                        url: `profile://${subProfileId}`,
+                        success: true,
+                        nodes: subResult.nodes,
+                        error: null,
+                        isSubProfile: true,
+                    });
+                }
+            } catch (err) {
+                console.error(`[Profile Nesting] 拉取子订阅组异常 ${subProfileId}:`, err);
+            }
+        }
+    }
+
     // 合并所有结果
-    const allResults = [...subscriptionResults, ...manualNodeResults];
+    const allResults = [...subscriptionResults, ...manualNodeResults, ...nestedSubProfileResults];
 
     // 统计所有节点
     const allNodes = [];
@@ -294,9 +422,12 @@ export async function handleProfileMode(
 
     return {
         success: true,
+        profileName: profile.name || '',
         subscriptions: allResults,
         nodes: processedNodes,
         totalCount: processedNodes.length,
+        // 预览来源：persistence=读 D1 快照；live=本次实时拉取
+        nodeSource: persistenceEnabled ? 'persistence' : 'live',
         stats: {
             protocols: protocolStats,
             regions: regionStats,

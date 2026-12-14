@@ -2,7 +2,54 @@ import { urlsToClashProxies } from '../../../utils/url-to-clash.js';
 import { normalizeUnifiedTemplateModel } from '../template-model.js';
 import { buildSingboxDnsConfig, DNS_PROXY_GROUP, SINGBOX_CN_RULE_SET } from '../safe-dns.js';
 import { getSingboxDnsRuleSet, pinRemoteRuleUrl } from '../builtin-rules-provider.js';
+import { SINGBOX_SNIFF_RULE } from '../sniffing-config.js';
 import { buildModernSingboxConfig } from '../modern-singbox-config.js';
+
+// 与 builtin-singbox-generator.js 的同名函数保持一致：fork modern 配置
+// （Momo 兼容、手动/自动选择、油管去广告优先、ChatGPT 台湾优先、fakeip
+// DNS、固定镜像 rule-set）为基线，叠加上游 v2.8.0 的首条域名嗅探、
+// localhost 直连，并为 rule-set 的 download_detour 补齐实际存在的
+// 🌐 DNS 出口选择器（modern 配置引用了该 tag 却未定义对应 outbound）。
+// 注意：自定义 sing-box JSON 模板不走这里，见 template-pipeline.js 的
+// renderSingboxFromJsonTemplate（raw URL 骨架 + filter 字段、组名无关）。
+function applyUpstreamSingboxEnhancements(config) {
+    const rules = Array.isArray(config.route?.rules) ? config.route.rules : [];
+    const withoutSniff = rules.filter((rule) => rule?.action !== 'sniff');
+    const localhostRule = { domain_suffix: ['localhost'], outbound: 'DIRECT' };
+    const hasLocalhost = withoutSniff.some(
+        (rule) => Array.isArray(rule?.domain_suffix) && rule.domain_suffix.includes('localhost')
+    );
+    const privateIndex = withoutSniff.findIndex((rule) => rule?.ip_is_private === true);
+    if (!hasLocalhost) {
+        withoutSniff.splice(
+            privateIndex >= 0 ? privateIndex + 1 : withoutSniff.length,
+            0,
+            localhostRule
+        );
+    }
+    config.route = {
+        ...config.route,
+        rules: [{ ...SINGBOX_SNIFF_RULE }, ...withoutSniff],
+    };
+
+    const outbounds = Array.isArray(config.outbounds) ? config.outbounds : [];
+    if (!outbounds.some((outbound) => outbound?.tag === DNS_PROXY_GROUP)) {
+        const existingTags = new Set(outbounds.map((outbound) => outbound?.tag));
+        const members = ['🚀 节点选择', '👋 手动选择', '♻️ 自动选择', 'DIRECT'].filter((tag) =>
+            existingTags.has(tag)
+        );
+        config.outbounds = [
+            ...outbounds,
+            {
+                tag: DNS_PROXY_GROUP,
+                type: 'selector',
+                outbounds: members.length > 0 ? members : ['DIRECT'],
+                default: members[0] || 'DIRECT',
+            },
+        ];
+    }
+    return config;
+}
 
 function sanitizeTag(value) {
     return String(value || '').trim() || 'Untitled';
@@ -56,7 +103,7 @@ export function buildOutbound(proxy) {
         };
     }
 
-    if (type === 'socks' || type === 'socks5') {
+    if (type === 'socks' || type === 'socks5' || type === 'socks5-tls') {
         const outbound = {
             tag,
             type: 'socks',
@@ -66,6 +113,13 @@ export function buildOutbound(proxy) {
         };
         if (proxy.username) outbound.username = proxy.username;
         if (proxy.password) outbound.password = proxy.password;
+        if (type === 'socks5-tls') {
+            outbound.tls = {
+                enabled: true,
+                server_name: proxy.servername ?? proxy.sni ?? server,
+                insecure: proxy['skip-cert-verify'] === true || proxy.skipCertVerify === true,
+            };
+        }
         return outbound;
     }
 
@@ -371,7 +425,7 @@ function detectRuleSetFormat(url) {
     return raw.endsWith('.srs') ? 'binary' : 'source';
 }
 
-function buildRuleSets(rules) {
+function buildRuleSets(rules, { isChinaClient = false } = {}) {
     const remoteRuleSets = rules
         .filter(
             (rule) =>
@@ -381,7 +435,7 @@ function buildRuleSets(rules) {
             tag: sanitizeTag(`${rule.policy}_${rule.value}`),
             type: 'remote',
             format: detectRuleSetFormat(rule.value),
-            url: pinRemoteRuleUrl(rule.value),
+            url: pinRemoteRuleUrl(rule.value, { isChinaClient }),
             update_interval: '24h',
             download_detour: DNS_PROXY_GROUP,
         }));
@@ -430,7 +484,12 @@ export function renderSingboxFromTemplateModel(model, options = {}) {
             ? normalizedModel.proxies
             : urlsToClashProxies(proxyUrls);
     const proxyOutbounds = proxies.map(buildOutbound).filter(Boolean);
-    const config = buildModernSingboxConfig(proxyOutbounds);
+    // Fork modern 配置为基线：INI 模板的分组/规则/customDnsOverride 不再
+    // 映射到 sing-box（buildGroupOutbounds/mapRuleToSingbox/buildRuleSets
+    // 保留未用，其中含上游 isChinaClient 镜像逻辑；modern rule-set 走
+    // pinRemoteRuleUrl 固定镜像，不随 isChinaClient 切换）。上游嗅探/
+    // localhost/DNS 出口由 applyUpstreamSingboxEnhancements 叠加。
+    const config = applyUpstreamSingboxEnhancements(buildModernSingboxConfig(proxyOutbounds));
 
     return JSON.stringify(config, null, 2) + '\n';
 }

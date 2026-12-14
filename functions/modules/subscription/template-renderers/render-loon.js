@@ -1,5 +1,5 @@
 import { urlsToClashProxies } from '../../../utils/url-to-clash.js';
-import { normalizeUnifiedTemplateModel } from '../template-model.js';
+import { formatRuleExtras, normalizeUnifiedTemplateModel } from '../template-model.js';
 
 function buildProxyLine(proxy) {
     const type = String(proxy.type || '').toLowerCase();
@@ -297,9 +297,9 @@ function buildRuleLine(rule) {
         return `FINAL,${rule.policy}`;
     }
     if (type === 'GEOIP') {
-        return `GEOIP,${rule.value || 'CN'},${rule.policy}`;
+        return `GEOIP,${rule.value || 'CN'},${rule.policy}${formatRuleExtras(rule)}`;
     }
-    return `${type},${rule.value},${rule.policy}`;
+    return `${type},${rule.value},${rule.policy}${formatRuleExtras(rule)}`;
 }
 
 function buildRemoteRuleLine(rule) {

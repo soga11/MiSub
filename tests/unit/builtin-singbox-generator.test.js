@@ -139,6 +139,17 @@ describe('Built-in Sing-box generator', () => {
             ])
         );
         expect(parsed.dns.servers.every((server) => !Object.hasOwn(server, 'address'))).toBe(true);
+        // rule-set download_detour 引用的 DNS 出口选择器必须真实存在
+        const dnsExit = parsed.outbounds.find((outbound) => outbound.tag === '🌐 DNS 出口');
+        expect(dnsExit?.type).toBe('selector');
+        expect(dnsExit?.outbounds).toContain('🚀 节点选择');
+        expect(
+            parsed.route.rule_set.every(
+                (ruleSet) =>
+                    !ruleSet.download_detour ||
+                    parsed.outbounds.some((outbound) => outbound.tag === ruleSet.download_detour)
+            )
+        ).toBe(true);
         expect(trojanNode?.type).toBe('trojan');
         expect(trojanNode?.tls?.enabled).toBe(true);
         expect(trojanNode?.tls?.server_name).toBe('example.org');
@@ -147,10 +158,57 @@ describe('Built-in Sing-box generator', () => {
         expect(trojanNode?.transport?.headers?.Host).toBe('example.com');
     });
 
+    it('uses encrypted foreign DNS in both clean and polluted modes', () => {
+        // 上游 Safe-DNS 的 dns-foreign-1/DNS 出口 detour 结构已被 fork
+        // modern 基线取代：两种模式下境外解析均为经节点选择的 DoH，
+        // 国内域名走 local，dnsMode 不得把境外解析降级为明文。
+        for (const dnsMode of ['clean', 'polluted']) {
+            const parsed = JSON.parse(
+                generateBuiltinSingboxConfig('trojan://password@1.2.3.4:443#Trojan', { dnsMode })
+            );
+            expect(parsed.dns.servers).toEqual(
+                expect.arrayContaining([
+                    expect.objectContaining({
+                        tag: 'remote',
+                        type: 'https',
+                        server: '8.8.8.8',
+                        detour: '🚀 节点选择',
+                    }),
+                    expect.objectContaining({ tag: 'local', type: 'https', server: '223.5.5.5' }),
+                ])
+            );
+            expect(parsed.dns.final).toBe('remote');
+            expect(parsed.dns.rules).toEqual(
+                expect.arrayContaining([
+                    expect.objectContaining({ rule_set: 'geosite-cn', server: 'local' }),
+                ])
+            );
+        }
+    });
+
+    it('sniffs domain from hardcoded-IP connections as the first route rule', () => {
+        const parsed = JSON.parse(
+            generateBuiltinSingboxConfig('trojan://password@1.2.3.4:443#Trojan', {
+                ruleLevel: 'relay',
+            })
+        );
+
+        expect(parsed.route.rules[0]).toEqual({ action: 'sniff' });
+        // fork modern 顺序：嗅探后先 hijack-dns/resolve，再 clash_mode 与
+        // 私有网段/localhost 直连（上游为嗅探后紧接私有网段直连）
+        expect(parsed.route.rules[1]).toMatchObject({ action: 'hijack-dns' });
+        expect(parsed.route.rules).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ ip_is_private: true, outbound: 'DIRECT' }),
+                expect.objectContaining({ domain_suffix: ['localhost'], outbound: 'DIRECT' }),
+            ])
+        );
+    });
+
     it('uses the modern remote/local/fakeip DNS baseline', () => {
         const parsed = JSON.parse(
             generateBuiltinSingboxConfig('trojan://password@1.2.3.4:443#Trojan', {
-                dnsMode: 'polluted',
+                ruleLevel: 'relay',
             })
         );
         expect(parsed.dns.servers).toEqual(
@@ -203,7 +261,7 @@ describe('Built-in Sing-box generator', () => {
         expect(ssNode?.tls).toBeUndefined();
     });
 
-    it('omits Clash-only TUIC udp_relay_mode from sing-box output', () => {
+    it('keeps TUIC udp_relay_mode (native/quic) in sing-box output', () => {
         const result = generateBuiltinSingboxConfig(
             'tuic://uuid-tuic:pass-tuic@tuic.example.com:443?sni=tuic.example.com&congestion_control=bbr&udp_relay_mode=quic#TUICNode'
         );
@@ -211,7 +269,7 @@ describe('Built-in Sing-box generator', () => {
         const tuicNode = parsed.outbounds.find((outbound) => outbound.tag.endsWith('TUICNode'));
 
         expect(tuicNode?.type).toBe('tuic');
-        expect(tuicNode?.udp_relay_mode).toBeUndefined();
+        expect(tuicNode?.udp_relay_mode).toBe('quic');
     });
 
     it('should use rule_set for geoip instead of deprecated geoip field (sing-box 1.12+)', () => {

@@ -3,20 +3,176 @@
  * 将节点 URL 列表转换为基础可用的 sing-box JSON 配置。
  */
 
-import { urlToClashProxy, urlsToClashProxies } from '../../utils/url-to-clash.js';
+import { urlsToClashProxies } from '../../utils/url-to-clash.js';
 import { getUniqueName } from './name-utils.js';
-import { groupNodeLinesByRegion } from './region-groups.js';
-import {
-    POLICY_GROUPS,
-    getBuiltinRules,
-    getRemoteProviderDefinitions,
-    getSingboxDnsRuleSet,
-    DEFAULT_SELECT_GROUP,
-    DEFAULT_RELAY_GROUP,
-    pruneProxyGroups,
-} from './builtin-rules-provider.js';
-import { buildSingboxDnsConfig, DNS_PROXY_GROUP, SINGBOX_CN_RULE_SET } from './safe-dns.js';
+import { buildSingboxDnsConfig, DNS_PROXY_GROUP } from './safe-dns.js';
+import { SINGBOX_SNIFF_RULE } from './sniffing-config.js';
 import { buildModernSingboxConfig } from './modern-singbox-config.js';
+
+// Fork 的 modern 配置（Momo 兼容模板：手动/自动选择、油管去广告优先、
+// ChatGPT 台湾优先、fakeip DNS、固定镜像 rule-set）为基线，再叠加上游
+// v2.8.0 的行为：首条域名嗅探、localhost 直连、Safe-DNS 境外 DoH
+// （dns-foreign-* 经 🌐 DNS 出口）与国内明文 UDP（dns-cn-*）、.cn 后缀
+// 直连（geosite-cn 之后、geoip-cn 之前，仅一条），以及 relay 等级的
+// 链式代理（detour=入口节点 的落地副本，隐藏落地节点分组）。modern
+// 的 remote/local/fakeip DNS 与分组优先级保持不变；🌐 DNS 出口选择器
+// 在此补齐实际 outbound（modern 配置引用了该 tag 却未定义，sing-box
+// 会因悬空引用拒绝配置），同时作为 rule-set 的 download_detour。
+function ruleSetTags(rule) {
+    if (Array.isArray(rule?.rule_set)) return rule.rule_set;
+    return rule?.rule_set ? [rule.rule_set] : [];
+}
+
+function applyUpstreamSingboxEnhancements(config, nodeOutbounds = [], options = {}) {
+    const isRelay = String(options.ruleLevel || '').toUpperCase() === 'RELAY';
+    const rules = Array.isArray(config.route?.rules) ? config.route.rules : [];
+    let withoutSniff = rules.filter((rule) => rule?.action !== 'sniff');
+    const localhostRule = { domain_suffix: ['localhost'], outbound: 'DIRECT' };
+    const hasLocalhost = withoutSniff.some(
+        (rule) => Array.isArray(rule?.domain_suffix) && rule.domain_suffix.includes('localhost')
+    );
+    const privateIndex = withoutSniff.findIndex((rule) => rule?.ip_is_private === true);
+    if (!hasLocalhost) {
+        withoutSniff.splice(
+            privateIndex >= 0 ? privateIndex + 1 : withoutSniff.length,
+            0,
+            localhostRule
+        );
+    }
+
+    // 上游所有内置等级均在 GEOIP 之前包含 DOMAIN-SUFFIX,cn 直连；
+    // modern 基线只有 geosite-cn/ext-cn-domain，补一条 .cn 兜底。
+    const hasCnSuffix = withoutSniff.some(
+        (rule) => Array.isArray(rule?.domain_suffix) && rule.domain_suffix.includes('cn')
+    );
+    if (!hasCnSuffix) {
+        const geoipIndex = withoutSniff.findIndex((rule) => ruleSetTags(rule).includes('geoip-cn'));
+        withoutSniff.splice(geoipIndex >= 0 ? geoipIndex : withoutSniff.length, 0, {
+            domain_suffix: ['cn'],
+            outbound: 'DIRECT',
+        });
+    }
+
+    // relay 等级按上游形式把 route rule_set 规范化为数组；
+    // 非 relay 保持 fork modern 的字符串形式（sing-box 两者均接受）。
+    if (isRelay) {
+        withoutSniff = withoutSniff.map((rule) =>
+            rule?.rule_set && !Array.isArray(rule.rule_set)
+                ? { ...rule, rule_set: [rule.rule_set] }
+                : rule
+        );
+    }
+    config.route = {
+        ...config.route,
+        rules: [{ ...SINGBOX_SNIFF_RULE }, ...withoutSniff],
+    };
+
+    // Safe-DNS：上游服务器排在最前（国内 UDP 直连、境外 DoH 经
+    // 🌐 DNS 出口，customDnsOverride/dnsMode 在此生效），modern 的
+    // remote/local/fakeip 保留在后，dns.final 与 fakeip 首条规则不变。
+    // A/AAAA 仍由 fakeip 首条规则承载；其余查询中 .cn/.lan/.local 走
+    // 国内 UDP、HTTPS/SVCB 走境外 DoH，geosite-cn 仍走 local。
+    const upstreamDns = buildSingboxDnsConfig(options.customDnsOverride || '', {
+        mode: options.dnsMode,
+        proxyGroup: DNS_PROXY_GROUP,
+    });
+    const upstreamTags = new Set(upstreamDns.servers.map((server) => server.tag));
+    const domesticTag =
+        upstreamDns.servers.find((server) => server.tag.startsWith('dns-cn'))?.tag || 'dns-cn-1';
+    const foreignTag =
+        upstreamDns.servers.find((server) => server.tag.startsWith('dns-foreign'))?.tag ||
+        'dns-foreign-1';
+    config.dns = {
+        ...config.dns,
+        servers: [
+            ...upstreamDns.servers,
+            ...(Array.isArray(config.dns?.servers) ? config.dns.servers : []).filter(
+                (server) => !upstreamTags.has(server.tag)
+            ),
+        ],
+        rules: [
+            ...(Array.isArray(config.dns?.rules) ? config.dns.rules : []),
+            { domain_suffix: ['.cn', '.lan', '.local'], server: domesticTag },
+            { query_type: ['HTTPS', 'SVCB'], server: foreignTag },
+        ],
+    };
+
+    let outbounds = Array.isArray(config.outbounds) ? config.outbounds : [];
+
+    if (isRelay) {
+        // 上游 relay：每个节点生成 detour=入口节点 的链式落地副本，
+        // 🔗 链式代理仅选择这些副本，不输出落地节点分组；入口节点
+        // 只含自动/手动/直连/原始节点，避免与总出口互相回引成环。
+        const nodeTags = nodeOutbounds.map((outbound) => outbound.tag);
+        const chainOutbounds = nodeOutbounds.map((outbound) => ({
+            ...outbound,
+            tag: `🔗 链式代理 - ${outbound.tag}`,
+            detour: '入口节点',
+        }));
+        const chainTags = chainOutbounds.map((outbound) => outbound.tag);
+        const existingTags = new Set(outbounds.map((outbound) => outbound?.tag));
+        const entryMembers = ['♻️ 自动选择', '👋 手动选择', 'DIRECT', ...nodeTags].filter(
+            (tag, index, list) =>
+                list.indexOf(tag) === index && (existingTags.has(tag) || nodeTags.includes(tag))
+        );
+        outbounds = outbounds
+            .filter((outbound) => outbound?.tag !== '落地节点')
+            .map((outbound) => {
+                if (outbound?.tag === '🐟 漏网之鱼' && Array.isArray(outbound.outbounds)) {
+                    // 未匹配流量默认走链式代理（上游 relay 的 MATCH 语义），
+                    // 其余 modern 分组与规则顺序保持不变。
+                    return {
+                        ...outbound,
+                        outbounds: [
+                            '🔗 链式代理',
+                            ...outbound.outbounds.filter((tag) => tag !== '🔗 链式代理'),
+                        ],
+                    };
+                }
+                if (outbound?.tag === '🚀 节点选择' && Array.isArray(outbound.outbounds)) {
+                    return {
+                        ...outbound,
+                        outbounds: outbound.outbounds.includes('🔗 链式代理')
+                            ? outbound.outbounds
+                            : [...outbound.outbounds, '🔗 链式代理'],
+                    };
+                }
+                return outbound;
+            });
+        outbounds = [
+            ...outbounds,
+            ...chainOutbounds,
+            {
+                tag: '入口节点',
+                type: 'selector',
+                outbounds: entryMembers.length > 0 ? entryMembers : ['DIRECT'],
+            },
+            {
+                tag: '🔗 链式代理',
+                type: 'selector',
+                outbounds: chainTags.length > 0 ? chainTags : ['DIRECT'],
+            },
+        ];
+    }
+
+    if (!outbounds.some((outbound) => outbound?.tag === DNS_PROXY_GROUP)) {
+        const existingTags = new Set(outbounds.map((outbound) => outbound?.tag));
+        const members = ['🚀 节点选择', '👋 手动选择', '♻️ 自动选择', 'DIRECT'].filter((tag) =>
+            existingTags.has(tag)
+        );
+        outbounds = [
+            ...outbounds,
+            {
+                tag: DNS_PROXY_GROUP,
+                type: 'selector',
+                outbounds: members.length > 0 ? members : ['DIRECT'],
+                default: members[0] || 'DIRECT',
+            },
+        ];
+    }
+    config.outbounds = outbounds;
+    return config;
+}
 
 function cleanControlChars(str) {
     if (typeof str !== 'string') return str;
@@ -167,7 +323,12 @@ function buildOutbound(proxy) {
         const congestionControl =
             proxy['congestion-controller'] || proxy['congestion-control'] || proxy.congestion;
         if (congestionControl) outbound.congestion_control = congestionControl;
-        // sing-box TUIC schema has no udp_relay_mode field; do not emit Clash-only option.
+        // sing-box TUIC 支持 udp_relay_mode（仅 native / quic 两个合法值），
+        // 其他取值一律丢弃，避免解码失败（与 render-singbox 保持一致）
+        const udpRelayMode = proxy['udp-relay-mode'] || proxy.udpRelayMode;
+        if (udpRelayMode === 'native' || udpRelayMode === 'quic') {
+            outbound.udp_relay_mode = udpRelayMode;
+        }
         if (proxy['udp-over-stream'] !== undefined)
             outbound.udp_over_stream = Boolean(proxy['udp-over-stream']);
         if (proxy['zero-rtt-handshake'] !== undefined || proxy['reduce-rtt'] !== undefined) {
@@ -261,13 +422,8 @@ function buildOutbound(proxy) {
 }
 
 export function generateBuiltinSingboxConfig(nodeList, options = {}) {
-    const {
-        managedConfigUrl = '',
-        skipCertVerify = false,
-        enableUdp = false,
-        enableTfo = false,
-        ruleLevel = 'std',
-    } = options;
+    // options（ruleLevel/dnsMode/customDnsOverride 等）仍透传给
+    // urlsToClashProxies 处理节点级开关；配置骨架走 fork modern 基线。
 
     const cleanedNodeList = cleanControlChars(nodeList);
     const nodeUrls = cleanedNodeList
@@ -277,7 +433,6 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
 
     const outbounds = [];
     const usedNames = new Map();
-    const nodeEntries = [];
 
     const proxies = urlsToClashProxies(nodeUrls, options);
 
@@ -291,15 +446,20 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
         const outbound = buildOutbound(clashProxy);
         if (outbound) {
             outbounds.push(outbound);
-            nodeEntries.push({ tag: outbound.tag, outbound });
         }
     }
 
-    if (outbounds.length === 0) {
-        outbounds.push({ tag: 'DIRECT', type: 'direct' });
-    }
+    // 无可用节点时不预置 DIRECT：modern 配置自带 DIRECT/REJECT 并以
+    // DIRECT 兜底手动/自动分组，预置会产生重复 tag 的 outbound。
 
-    const config = buildModernSingboxConfig(outbounds);
+    // Fork modern 配置为基线；上游嗅探/localhost/.cn 直连、Safe-DNS
+    // （customDnsOverride/dnsMode）与 relay 链式代理（ruleLevel）由
+    // applyUpstreamSingboxEnhancements 叠加，见文件头说明。
+    const config = applyUpstreamSingboxEnhancements(
+        buildModernSingboxConfig(outbounds),
+        outbounds,
+        options
+    );
 
     return JSON.stringify(config, null, 2) + '\n';
 }
